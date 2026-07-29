@@ -189,6 +189,129 @@ test('keeps player names when row starts with numbering and excludes metadata ro
   });
 });
 
+test('does not flag a name spelled with digit-like letters as an unreadable score', () => {
+  for (const name of ['Bob', 'Bo', 'Sol', 'Bliss']) {
+    const rows = getLiveScoreRowsFromRecognition({
+      blocks: [
+        {
+          lines: [
+            scorecardLine(`${name} 4 4 5 5 4 3 4 5 4`, 20, [
+              name,
+              '4',
+              '4',
+              '5',
+              '5',
+              '4',
+              '3',
+              '4',
+              '5',
+              '4',
+            ]),
+          ],
+        },
+      ],
+    });
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      confidence: 'high',
+      name,
+      scores: [4, 4, 5, 5, 4, 3, 4, 5, 4],
+      unreadableFrames: [],
+    });
+    expect(getScanWarning(rows)).toBeNull();
+  }
+});
+
+test('treats an out total column as a column, not an unreadable score', () => {
+  const rows = getLiveScoreRowsFromRecognition({
+    blocks: [
+      {
+        lines: [
+          scorecardLine('Maya 5 4 5 4 4 3 5 5 4 39', 20, [
+            'Maya',
+            '5',
+            '4',
+            '5',
+            '4',
+            '4',
+            '3',
+            '5',
+            '5',
+            '4',
+            '39',
+          ]),
+        ],
+      },
+    ],
+  });
+
+  expect(rows[0]).toMatchObject({
+    confidence: 'high',
+    scores: [5, 4, 5, 4, 4, 3, 5, 5, 4],
+    total: 39,
+    unreadableFrames: [],
+  });
+});
+
+test('reads single digit-like glyphs as scores', () => {
+  const rows = getLiveScoreRowsFromRecognition({
+    blocks: [
+      {
+        lines: [
+          scorecardLine('Maya S 4 5 4 4 3 5 5 4', 20, [
+            'Maya',
+            'S',
+            '4',
+            '5',
+            '4',
+            '4',
+            '3',
+            '5',
+            '5',
+            '4',
+          ]),
+        ],
+      },
+    ],
+  });
+
+  expect(rows[0]).toMatchObject({
+    scores: [5, 4, 5, 4, 4, 3, 5, 5, 4],
+    unreadableFrames: [],
+  });
+});
+
+test('marks a row for review when a score cell could not be read', () => {
+  const rows = getLiveScoreRowsFromRecognition({
+    blocks: [
+      {
+        lines: [
+          scorecardLine('Maya 4 4 5 5 4 3 4 5 4x0 4', 20, [
+            'Maya',
+            '4',
+            '4',
+            '5',
+            '5',
+            '4',
+            '3',
+            '4',
+            '5',
+            '4x0',
+            '4',
+          ]),
+        ],
+      },
+    ],
+  });
+
+  expect(rows[0].confidence).toBe('review');
+  expect(rows[0].unreadableFrames).toHaveLength(1);
+  expect(getScanWarning(rows)).toBe(
+    'Check the highlighted numbers for Maya. Tap a cell to correct it.',
+  );
+});
+
 test('ignores non-player ui text rows even when they contain score-like numbers', () => {
   const rows = getLiveScoreRowsFromRecognition({
     blocks: [

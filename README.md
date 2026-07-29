@@ -1,33 +1,42 @@
 # Golf Lens
 
-Golf Lens is a React Native app for scanning golf scorecards. The current build is a camera-first live scanner that reads scorecard rows with on-device OCR, highlights unreadable numbers, and overlays player totals after the same result appears across consecutive scans.
+Golf Lens is a React Native app for scanning golf scorecards. The current build is a camera-first scanner: point at a card, tap Capture, and the app reads the score rows with on-device OCR and shows an editable front-nine grid with running totals.
 
 ## Current Build
 
 The current app:
 
-- Requests camera permission.
-- Opens the rear camera with `react-native-vision-camera`.
-- Shows a full-screen live camera preview.
-- Captures periodic still frames in the background.
+- Requests camera permission, and offers a retry or a Settings shortcut if it was denied.
+- Opens the rear camera with `react-native-vision-camera` and shows a full-screen preview.
+- Pauses the camera whenever the app leaves the foreground.
+- Captures a still frame when the user taps Capture (photo output on iOS, snapshot on Android).
 - Runs on-device text recognition with `@react-native-ml-kit/text-recognition`.
 - Parses spatial OCR rows into player names, front-nine scores, and totals.
-- Waits for a stable repeated scan before committing visible totals.
-- Shows warning copy when no rows are detected, a row is incomplete, or OCR needs review.
-- Draws red overlay boxes around score-like OCR elements that were not readable as valid scores.
-- Does not include database, login, saving, or backend yet.
+- Renders one editable row per player so any misread hole can be corrected by hand; totals update live.
+- Highlights rows that need review and empty hole cells, and shows warning copy when no rows are detected, a row is incomplete, or a cell was unreadable.
+- Keeps everything on device. There is no database, login, saving, or backend yet.
+
+### Parsing Rules
+
+`src/scorecardParser.ts` classifies every OCR token as one of three things:
+
+- **Hole score** - resolves to 1-12, including single glyphs OCR commonly substitutes for a digit (`S` for 5, `B` for 8, `l` for 1). OCR sometimes merges a whole row into one long run of digits, which is split back apart.
+- **Ignored column** - a well-formed number that is not a per-hole score (out/in totals, yardage, handicap index), or a word that is not a score cell. These never raise a warning.
+- **Unreadable** - sits where a score should be but cannot be resolved (for example `4x0`). These are collected as `unreadableFrames` and drop the row to `review` confidence.
+
+The distinction matters: treating an out total or a player name such as "Bob" as unreadable would flag a review on nearly every real scorecard.
 
 ## Key Files
 
-- `App.tsx`: Main camera screen, permission flow, live frame capture, OCR orchestration, scan stability, overlay boxes, warnings, and totals UI.
-- `src/scorecardParser.ts`: Pure scorecard OCR parsing, score normalization, duplicate suppression, summaries, and warning selection.
+- `App.tsx`: Main camera screen, permission flow, capture and OCR orchestration, editable score grid, warnings, and totals UI.
+- `src/scorecardParser.ts`: Pure scorecard OCR parsing, token classification, score normalization, duplicate suppression, summaries, and warning selection.
 - `android/app/src/main/AndroidManifest.xml`: Adds Android camera permission.
 - `ios/GolfLens/Info.plist`: Adds iOS camera usage text: `This app uses the camera to scan golf score numbers.`
 - `package.json` and `package-lock.json`: Adds `react-native-vision-camera`, `react-native-nitro-modules`, `react-native-nitro-image`, and `@react-native-ml-kit/text-recognition`.
 - `ios/Podfile.lock`: Updated after installing iOS pods.
-- `__tests__/App.test.tsx`: Covers app rendering and live scan status copy.
-- `__tests__/scorecardParser.test.ts`: Covers parser row extraction, duplicate rows, summaries, and incomplete-row warnings.
-- `jest.config.js` and `jest.setup.js`: Adds Jest mocks for the native camera module, mock camera device, and mock photo capture output.
+- `__tests__/App.test.tsx`: Covers rendering, status copy, the capture -> OCR -> editable rows flow, hole editing, reset, capture failures, and review highlighting.
+- `__tests__/scorecardParser.test.ts`: Covers parser row extraction, duplicate rows, summaries, incomplete-row warnings, digit-like names, out totals, and unreadable cells.
+- `jest.config.js` and `jest.setup.js`: Adds Jest mocks for the native camera module, mock camera device, mock photo capture output, and a spatial OCR fixture.
 - `ios/GolfLens.xcodeproj/project.pbxproj`: Includes Xcode project updates and disables user script sandboxing for React Native iOS builds.
 - `ios/GolfLens.xcodeproj/xcshareddata/xcschemes/GolfLens.xcscheme`: Xcode scheme upgrade metadata.
 
@@ -141,7 +150,7 @@ Suggested next path:
 
 1. Improve OCR parsing for full scorecards, back nine, totals, and multiple players.
 2. Add image preprocessing such as grayscale, contrast, and sharpening.
-3. Add score correction for uncertain or missing holes.
+3. Draw the parser's `unreadableFrames` over the preview. The frames are already produced per row; what is missing is the mapping from OCR image coordinates to preview coordinates.
 4. Persist confirmed scorecards locally.
 5. Add a lightweight marketing-ready scan history screen.
 
@@ -156,9 +165,8 @@ OCR will not automatically recognize only golf scorecards. The app should make O
 
 The important user flow after OCR:
 
-1. User hovers over the scorecard.
-2. App reads live frames until the score rows stabilize.
-3. OCR finds candidate player rows and scores.
-4. App shows recognized totals on screen.
-5. User reviews any highlighted uncertain numbers.
-6. User confirms or corrects the numbers when the review flow is added.
+1. User frames the scorecard and taps Capture.
+2. OCR finds candidate player rows and scores.
+3. App shows recognized scores and totals in an editable grid.
+4. App highlights rows that need review and any hole it could not fill.
+5. User corrects those cells in place; totals update as they type.

@@ -40,6 +40,17 @@ export type TextRecognitionLike = {
 };
 
 const DISPLAYED_SCORE_COUNT = 9;
+const MAX_TRACKED_SCORES = 18;
+const MIN_HOLE_SCORE = 1;
+const MAX_HOLE_SCORE = 12;
+// A single glyph that OCR commonly returns instead of a digit. Only checked one
+// character at a time so player names such as "Bob" or "Sol" are not mistaken
+// for score cells.
+const CONFUSABLE_DIGIT_GLYPH = /^[OoIl|BbSs]$/;
+// A number with optional punctuation around it and no letters mixed in, such as
+// "38", "(38)" or "154." Those are well-formed columns (out/in totals, yardage,
+// handicap index) rather than unreadable score cells.
+const PLAIN_NUMBER = /^[^\dA-Za-z]*\d+[^\dA-Za-z]*$/;
 const NON_PLAYER_NAME_WORDS = new Set([
   'capture',
   'clearer',
@@ -66,7 +77,7 @@ const NON_PLAYER_NAME_WORDS = new Set([
 export function getLiveScoreRowsFromRecognition(result: TextRecognitionLike) {
   const parsedRows = getPlayerScoreRowsFromSpatialLayout(result).map(row => {
     const scores = normalizeDisplayedScores(row.scores);
-    const confidence = getScoreConfidence(scores);
+    const confidence = getScoreConfidence(scores, row.unreadableFrames);
 
     return {
       ...row,
@@ -88,6 +99,11 @@ export function getScanWarning(rows: ParsedRowWithFrame[]) {
   const missing = rows.find(row => row.scores.length < DISPLAYED_SCORE_COUNT);
   if (missing) {
     return `Missing numbers for ${missing.name}. Hold still so handwriting is clearer.`;
+  }
+
+  const unreadable = rows.find(row => (row.unreadableFrames?.length ?? 0) > 0);
+  if (unreadable) {
+    return `Check the highlighted numbers for ${unreadable.name}. Tap a cell to correct it.`;
   }
 
   const review = rows.find(row => row.confidence === 'review');
@@ -186,7 +202,9 @@ export function normalizeDisplayedScores(scores: number[]) {
     return scores;
   }
 
-  const clipped = scores.filter(score => score >= 1 && score <= 12);
+  const clipped = scores.filter(
+    score => score >= MIN_HOLE_SCORE && score <= MAX_HOLE_SCORE,
+  );
   if (clipped.length <= DISPLAYED_SCORE_COUNT) {
     return clipped;
   }
@@ -232,7 +250,7 @@ function buildPlayerRowFromSpatialGroup(
   const name = getPlayerName(ordered[0]?.text ?? mergedText, mergedTokens);
   let { scores, unreadableFrames } = parseScoresFromElements(mergedElements);
   if (scores.length === 0) {
-    scores = parseScoreTokens(mergedTokens.join(' ')).slice(0, 18);
+    scores = parseScoreTokens(mergedTokens);
   }
   if (/^\s*\d{1,2}[.)]\s*[A-Za-z]/.test(mergedText) && scores.length > 0) {
     scores = scores.slice(1);
@@ -254,7 +272,7 @@ function buildPlayerRowFromSpatialGroup(
   };
 
   return {
-    confidence: getScoreConfidence(scores),
+    confidence: getScoreConfidence(scores, unreadableFrames),
     frame,
     id: `${name}-${scores.join('-')}`,
     name,
@@ -264,6 +282,58 @@ function buildPlayerRowFromSpatialGroup(
   };
 }
 
+type ScoreTokenReading =
+  // The token is not a score cell at all (a name, a label, an out/in total, a
+  // yardage). It is ignored without flagging anything for the player.
+  | { kind: 'ignored' }
+  // The token resolved to one or more hole scores.
+  | { kind: 'scores'; values: number[] }
+  // The token sits where a score should be but could not be read, so the player
+  // needs to check it.
+  | { kind: 'unreadable' };
+
+/**
+ * Classifies a single OCR token as hole scores, an ignorable column, or an
+ * unreadable score cell.
+ */
+function readScoreToken(raw: string): ScoreTokenReading {
+  const compact = raw.replace(/\s+/g, '');
+  if (!compact) {
+    return { kind: 'ignored' };
+  }
+
+  const isConfusableGlyph = CONFUSABLE_DIGIT_GLYPH.test(compact);
+  if (!/\d/.test(compact) && !isConfusableGlyph) {
+    return { kind: 'ignored' };
+  }
+
+  const digits = normalizeScoreText(compact).replace(/\D/g, '');
+  if (!digits) {
+    return { kind: 'ignored' };
+  }
+
+  if (digits.length <= 2) {
+    const value = Number(digits);
+    if (value >= MIN_HOLE_SCORE && value <= MAX_HOLE_SCORE) {
+      return { kind: 'scores', values: [value] };
+    }
+  } else if (digits.length <= MAX_TRACKED_SCORES && digits.length >= 6) {
+    // OCR sometimes merges a whole row of single-digit scores into one token.
+    const runScores = digits
+      .split('')
+      .map(Number)
+      .filter(value => value >= MIN_HOLE_SCORE && value <= 9);
+
+    if (runScores.length > 0) {
+      return { kind: 'scores', values: runScores };
+    }
+  }
+
+  return PLAIN_NUMBER.test(compact)
+    ? { kind: 'ignored' }
+    : { kind: 'unreadable' };
+}
+
 function parseScoresFromElements(
   elements: Array<{ frame: FrameRect; text: string }>,
 ) {
@@ -271,48 +341,20 @@ function parseScoresFromElements(
   const unreadableFrames: FrameRect[] = [];
 
   for (const element of elements) {
-    if (scores.length >= 18) {
+    if (scores.length >= MAX_TRACKED_SCORES) {
       break;
     }
-    const raw = element.text.trim();
-    if (!raw) {
-      continue;
+
+    const reading = readScoreToken(element.text);
+    if (reading.kind === 'scores') {
+      scores.push(...reading.values);
+    } else if (reading.kind === 'unreadable') {
+      unreadableFrames.push(element.frame);
     }
-
-    if (!looksLikeScoreToken(raw)) {
-      continue;
-    }
-
-    const cleaned = normalizeScoreText(raw).replace(/[^\d]/g, '');
-    if (!cleaned) {
-      continue;
-    }
-
-    if (/^\d{1,2}$/.test(cleaned)) {
-      const value = Number(cleaned);
-      if (value >= 1 && value <= 12) {
-        scores.push(value);
-        continue;
-      }
-    }
-
-    if (/^\d{6,18}$/.test(cleaned)) {
-      const runScores = cleaned
-        .split('')
-        .map(token => Number(token))
-        .filter(value => Number.isInteger(value) && value >= 1 && value <= 9);
-
-      if (runScores.length > 0) {
-        scores.push(...runScores);
-        continue;
-      }
-    }
-
-    unreadableFrames.push(element.frame);
   }
 
   return {
-    scores: scores.slice(0, 18),
+    scores: scores.slice(0, MAX_TRACKED_SCORES),
     unreadableFrames,
   };
 }
@@ -324,28 +366,27 @@ function splitLineTokens(text: string) {
     .filter(Boolean);
 }
 
-function parseScoreTokens(text: string) {
-  const normalized = normalizeScoreText(text);
-  const explicitTokens = (normalized.match(/\b\d{1,2}\b/g) ?? [])
-    .map(token => Number(token))
-    .filter(value => Number.isInteger(value) && value >= 1 && value <= 12);
+function parseScoreTokens(tokens: string[]) {
+  const scores: number[] = [];
 
-  if (explicitTokens.length >= 3) {
-    return explicitTokens;
+  for (const token of tokens) {
+    if (scores.length >= MAX_TRACKED_SCORES) {
+      break;
+    }
+
+    const reading = readScoreToken(token);
+    if (reading.kind === 'scores') {
+      scores.push(...reading.values);
+    }
   }
 
-  const compactRuns = normalized.match(/\d{6,18}/g) ?? [];
-  return compactRuns
-    .flatMap(run => run.split(''))
-    .map(token => Number(token))
-    .filter(value => Number.isInteger(value) && value >= 1 && value <= 9);
+  return scores.slice(0, MAX_TRACKED_SCORES);
 }
 
 function getPlayerName(text: string, orderedTokens: string[] = []) {
   const tokenName = extractNameFromTokens(orderedTokens);
   const tokenNameWords = getCandidateNameWords(tokenName);
   const cleanedName = text
-    .replace(tokenName, tokenName ? `${tokenName} ` : '')
     .replace(/\d+/g, ' ')
     .replace(/[^A-Za-z .'-]/g, ' ')
     .replace(
@@ -422,7 +463,7 @@ function looksLikeMetadataRow(name: string, scores: number[]) {
   ) {
     return true;
   }
-  return scores.some(score => score > 12);
+  return scores.some(score => score > MAX_HOLE_SCORE);
 }
 
 function normalizeScoreText(text: string) {
@@ -435,10 +476,19 @@ function normalizeScoreText(text: string) {
 
 function looksLikeScoreToken(text: string) {
   const compact = text.replace(/\s+/g, '');
-  return /\d/.test(compact) || /^[OoIl|BbSs]+$/.test(compact);
+  if (!compact) {
+    return false;
+  }
+  return /\d/.test(compact) || CONFUSABLE_DIGIT_GLYPH.test(compact);
 }
 
-function getScoreConfidence(scores: number[]): ScoreConfidence {
+function getScoreConfidence(
+  scores: number[],
+  unreadableFrames: FrameRect[] = [],
+): ScoreConfidence {
+  if (unreadableFrames.length > 0) {
+    return 'review';
+  }
   return scores.length >= DISPLAYED_SCORE_COUNT ? 'high' : 'review';
 }
 

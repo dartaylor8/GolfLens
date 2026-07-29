@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
+  Keyboard,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -31,6 +34,7 @@ type ScanStatus = 'idle' | 'capturing' | 'ready' | 'warning' | 'error';
 type EditablePlayerRow = {
   id: string;
   name: string;
+  needsReview: boolean;
   scores: string[];
 };
 
@@ -41,9 +45,8 @@ type ScanState = {
   warning: string | null;
 };
 
-const IS_TEST_ENV =
-  (globalThis as { __GOLF_LENS_TEST__?: boolean }).__GOLF_LENS_TEST__ === true;
 const DISPLAY_HOLE_COUNT = 9;
+const CAPTURE_ERROR_COPY = 'Could not read that capture. Try again.';
 
 const INITIAL_SCAN_STATE: ScanState = {
   ocrHint: '',
@@ -58,27 +61,52 @@ function App() {
   const photoOutput = usePhotoOutput();
   const cameraRef = useRef<CameraRef>(null);
   const scanBusyRef = useRef(false);
+  const isMountedRef = useRef(true);
   const { canRequestPermission, hasPermission, requestPermission } =
     useCameraPermission();
   const [scanState, setScanState] = useState<ScanState>(INITIAL_SCAN_STATE);
+  const [isForeground, setIsForeground] = useState(isForegroundAppState);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // Keep the camera off while the app is backgrounded so it does not hold the
+  // capture session (and the privacy indicator) when it is not on screen.
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', () => {
+      setIsForeground(isForegroundAppState());
+    });
+    return () => subscription.remove();
+  }, []);
 
   useEffect(() => {
     if (!hasPermission && canRequestPermission) {
-      requestPermission();
+      requestPermission().catch(() => {
+        // The permission screen stays visible and offers a retry.
+      });
     }
   }, [canRequestPermission, hasPermission, requestPermission]);
 
+  const openPermissionSettings = useCallback(() => {
+    if (canRequestPermission) {
+      requestPermission().catch(() => {
+        Linking.openSettings().catch(() => {});
+      });
+      return;
+    }
+    Linking.openSettings().catch(() => {});
+  }, [canRequestPermission, requestPermission]);
+
   const captureScorecard = useCallback(async () => {
-    if (
-      IS_TEST_ENV ||
-      scanBusyRef.current ||
-      !cameraRef.current ||
-      !hasPermission ||
-      !device
-    ) {
+    if (scanBusyRef.current || !cameraRef.current || !hasPermission || !device) {
       return;
     }
 
+    Keyboard.dismiss();
     scanBusyRef.current = true;
     setScanState(prev => ({
       ...prev,
@@ -87,51 +115,38 @@ function App() {
     }));
 
     try {
-      let uri = '';
-      if (Platform.OS === 'ios') {
-        const photo = await photoOutput.capturePhoto(
-          {
-            enableShutterSound: false,
-            flashMode: 'off',
-          },
-          {},
-        );
-        const fullPhotoPath = await photo.saveToTemporaryFileAsync();
-        uri = toFileUri(fullPhotoPath);
-        photo.dispose();
-      } else {
-        const snapshot = await cameraRef.current.takeSnapshot();
-        const tempPath = await snapshot.saveToTemporaryFileAsync('jpg', 85);
-        uri = toFileUri(tempPath);
+      const uri = await captureFrameUri(cameraRef.current, photoOutput);
+      const result = await TextRecognition.recognize(uri);
+      if (!isMountedRef.current) {
+        return;
       }
 
-      const result = await TextRecognition.recognize(uri);
       const parsedRowsFull = getLiveScoreRowsFromRecognition(result);
       const parsedRows = parsedRowsFull.map(row => ({
         id: row.id,
         name: row.name,
+        needsReview: row.confidence === 'review',
         scores: toEditableScores(row.scores),
       }));
       const warning = getScanWarning(parsedRowsFull);
-      const noRowsWarning =
-        parsedRows.length === 0
-          ? 'No player rows detected. Reframe and capture again.'
-          : null;
 
       setScanState({
         ocrHint: summarizePlayerRows(parsedRowsFull).slice(0, 160),
         rows: parsedRows,
-        status: warning || noRowsWarning ? 'warning' : 'ready',
-        warning: warning ?? noRowsWarning,
+        status: warning ? 'warning' : 'ready',
+        warning,
       });
     } catch (error) {
+      if (__DEV__) {
+        console.warn('Scorecard capture failed', error);
+      }
+      if (!isMountedRef.current) {
+        return;
+      }
       setScanState(prev => ({
         ...prev,
         status: 'error',
-        warning:
-          error instanceof Error
-            ? error.message
-            : 'OCR failed. Try another capture.',
+        warning: CAPTURE_ERROR_COPY,
       }));
     } finally {
       scanBusyRef.current = false;
@@ -139,6 +154,7 @@ function App() {
   }, [device, hasPermission, photoOutput]);
 
   const resetScore = useCallback(() => {
+    Keyboard.dismiss();
     setScanState(INITIAL_SCAN_STATE);
   }, []);
 
@@ -185,19 +201,25 @@ function App() {
             ref={cameraRef}
             style={StyleSheet.absoluteFill}
             device={device}
-            isActive
+            isActive={isForeground}
             orientationSource="device"
             outputs={[photoOutput]}
             resizeMode="cover"
           />
 
           <SafeAreaView style={styles.content}>
-            <View style={styles.headerBadge}>
+            <View
+              accessibilityLiveRegion="polite"
+              accessibilityRole="header"
+              style={styles.headerBadge}>
               <Text style={styles.headerText}>{cameraStatusCopy}</Text>
             </View>
 
             {scanState.warning ? (
-              <View style={styles.warningBanner}>
+              <View
+                accessibilityLiveRegion="polite"
+                accessibilityRole="alert"
+                style={styles.warningBanner}>
                 <Text style={styles.warningText}>{scanState.warning}</Text>
               </View>
             ) : null}
@@ -224,26 +246,47 @@ function App() {
               ) : (
                 <ScrollView
                   contentContainerStyle={styles.rowsScrollContent}
+                  keyboardShouldPersistTaps="handled"
                   style={styles.rowsScrollView}>
                   {scanState.rows.map(row => (
-                    <View key={row.id} style={styles.scoreRow}>
-                      <Text numberOfLines={1} style={styles.scoreName}>
+                    <View
+                      key={row.id}
+                      style={[
+                        styles.scoreRow,
+                        row.needsReview && styles.scoreRowNeedsReview,
+                      ]}>
+                      <Text
+                        accessibilityLabel={
+                          row.needsReview
+                            ? `${row.name}, needs review`
+                            : row.name
+                        }
+                        numberOfLines={1}
+                        style={styles.scoreName}>
                         {row.name}
                       </Text>
                       <View style={styles.holeInputsRow}>
                         {row.scores.map((score, holeIndex) => (
                           <TextInput
+                            accessibilityLabel={`Hole ${holeIndex + 1} score for ${
+                              row.name
+                            }`}
                             key={`${row.id}-${holeIndex}`}
                             keyboardType="number-pad"
                             maxLength={2}
                             onChangeText={nextValue =>
                               updateHoleScore(row.id, holeIndex, nextValue)
                             }
-                            style={styles.scoreInput}
+                            style={[
+                              styles.scoreInput,
+                              !score && styles.scoreInputEmpty,
+                            ]}
                             value={score}
                           />
                         ))}
-                        <Text style={styles.scoreTotal}>
+                        <Text
+                          accessibilityLabel={`Total for ${row.name}`}
+                          style={styles.scoreTotal}>
                           {getEditableScoreTotal(row.scores)}
                         </Text>
                       </View>
@@ -261,13 +304,20 @@ function App() {
 
             <View style={styles.bottomControls}>
               <Pressable
+                accessibilityHint="Takes a photo and reads the scorecard"
+                accessibilityLabel="Capture scorecard"
                 accessibilityRole="button"
+                accessibilityState={{
+                  busy: scanState.status === 'capturing',
+                  disabled: scanState.status === 'capturing',
+                }}
                 disabled={scanState.status === 'capturing'}
                 onPress={captureScorecard}
                 style={({ pressed }) => [
                   styles.captureButton,
                   pressed && styles.captureButtonPressed,
-                  scanState.status === 'capturing' && styles.captureButtonDisabled,
+                  scanState.status === 'capturing' &&
+                    styles.captureButtonDisabled,
                 ]}>
                 {scanState.status === 'capturing' ? (
                   <ActivityIndicator color="#0f172a" />
@@ -277,6 +327,8 @@ function App() {
               </Pressable>
 
               <Pressable
+                accessibilityHint="Clears the scanned rows"
+                accessibilityLabel="Reset scorecard"
                 accessibilityRole="button"
                 onPress={resetScore}
                 style={({ pressed }) => [
@@ -298,12 +350,55 @@ function App() {
           <Text style={styles.permissionText}>
             {hasPermission
               ? 'Connect a camera-capable device to scan a scorecard.'
-              : 'Allow camera access so Golf Lens can read your card.'}
+              : 'Golf Lens reads scorecards through the camera. Nothing is uploaded or saved off your device.'}
           </Text>
+          {hasPermission ? null : (
+            <Pressable
+              accessibilityLabel="Allow camera access"
+              accessibilityRole="button"
+              onPress={openPermissionSettings}
+              style={({ pressed }) => [
+                styles.captureButton,
+                styles.permissionButton,
+                pressed && styles.captureButtonPressed,
+              ]}>
+              <Text style={styles.captureButtonText}>
+                {canRequestPermission ? 'Allow camera access' : 'Open Settings'}
+              </Text>
+            </Pressable>
+          )}
         </View>
       )}
     </View>
   );
+}
+
+type PhotoOutput = ReturnType<typeof usePhotoOutput>;
+
+function isForegroundAppState() {
+  const state = AppState.currentState;
+  return state !== 'background' && state !== 'inactive';
+}
+
+async function captureFrameUri(camera: CameraRef, photoOutput: PhotoOutput) {
+  if (Platform.OS === 'ios') {
+    const photo = await photoOutput.capturePhoto(
+      {
+        enableShutterSound: false,
+        flashMode: 'off',
+      },
+      {},
+    );
+
+    try {
+      return toFileUri(await photo.saveToTemporaryFileAsync());
+    } finally {
+      photo.dispose();
+    }
+  }
+
+  const snapshot = await camera.takeSnapshot();
+  return toFileUri(await snapshot.saveToTemporaryFileAsync('jpg', 85));
 }
 
 function toEditableScores(scores: number[]) {
@@ -383,9 +478,9 @@ const styles = StyleSheet.create({
   },
   holeHeaderCell: {
     color: '#93c5fd',
-    fontSize: 10,
+    fontSize: 11,
     textAlign: 'center',
-    width: 20,
+    width: 28,
   },
   holeHeaderRow: {
     alignItems: 'center',
@@ -428,6 +523,12 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '700',
     width: 66,
+  },
+  permissionButton: {
+    flex: 0,
+    maxWidth: 320,
+    paddingHorizontal: 24,
+    width: '100%',
   },
   permissionContainer: {
     alignItems: 'center',
@@ -473,7 +574,7 @@ const styles = StyleSheet.create({
   },
   rowsScrollView: {
     marginTop: 6,
-    maxHeight: 200,
+    maxHeight: 240,
   },
   sawText: {
     bottom: 72,
@@ -494,11 +595,15 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     borderWidth: 1,
     color: '#ffffff',
-    fontSize: 12,
-    height: 26,
+    fontSize: 15,
+    height: 36,
     paddingVertical: 0,
     textAlign: 'center',
-    width: 20,
+    width: 28,
+  },
+  scoreInputEmpty: {
+    backgroundColor: 'rgba(127, 29, 29, 0.55)',
+    borderColor: '#fca5a5',
   },
   scoreName: {
     color: '#ffffff',
@@ -509,21 +614,29 @@ const styles = StyleSheet.create({
   },
   scoreRow: {
     alignItems: 'center',
+    borderColor: 'transparent',
+    borderRadius: 6,
+    borderWidth: 1,
     flexDirection: 'row',
     justifyContent: 'space-between',
+    paddingHorizontal: 2,
+  },
+  scoreRowNeedsReview: {
+    backgroundColor: 'rgba(127, 29, 29, 0.28)',
+    borderColor: 'rgba(252, 165, 165, 0.75)',
   },
   scoreTotal: {
     color: '#ffffff',
     fontSize: 16,
     fontWeight: '800',
     textAlign: 'right',
-    width: 24,
+    width: 34,
   },
   totalHeaderCell: {
     color: '#93c5fd',
-    fontSize: 10,
+    fontSize: 11,
     textAlign: 'right',
-    width: 24,
+    width: 34,
   },
   warningBanner: {
     alignSelf: 'center',

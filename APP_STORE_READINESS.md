@@ -1,7 +1,7 @@
 # APP_STORE_READINESS.md
 
-Last updated: 2026-05-28
-Owner: Darius + Codex
+Last updated: 2026-07-29
+Owner: Darius + Codex + Claude
 App: GolfLens
 
 ## Submission Target
@@ -14,14 +14,14 @@ App: GolfLens
 
 | Area | Status | Notes | Last Updated |
 | --- | --- | --- | --- |
-| Core user flow (camera -> OCR -> totals) | In progress | Flow exists and runs; continue OCR reliability and correction UX. | 2026-05-28 |
+| Core user flow (camera -> OCR -> totals) | In progress | Fixed OCR parser bugs (digit-like player names such as "Bob"/"Sol" and out/in totals were wrongly flagged unreadable; a truly unreadable cell was silently reported as high confidence). Score grid is now editable per row with a visible needs-review highlight and empty-cell highlight. Camera now pauses when backgrounded, capture failures show friendly copy instead of raw error text, and permission denial offers a Settings shortcut. Still need image preprocessing, back nine, and multi-scan stability. | 2026-07-29 |
 | Onboarding | Not started | Need first-run guidance and permission education screen. | 2026-05-28 |
 | Settings screen | Not started | Required for production readiness standard. | 2026-05-28 |
 | Privacy/help screen | Not started | Add plain-language data handling and support guidance. | 2026-05-28 |
 | Support/credits screen | Not started | Add support contact and credits/licenses where needed. | 2026-05-28 |
 | Local save behavior | Not started | Add and validate local persistence for scan history/settings if in scope. | 2026-05-28 |
 | Release-mode validation | In progress | Device builds have run; release/archive checklist not complete. | 2026-05-28 |
-| Automated core-logic tests | In progress | Parser and app tests exist; expand edge/failure coverage. | 2026-05-28 |
+| Automated core-logic tests | In progress | Expanded coverage: digit-like names, out-total columns, unreadable-cell review flagging, capture -> OCR -> editable-row flow, per-hole edits, reset, capture failure, and no-rows-detected. 18 tests passing; `npx tsc --noEmit` and `npm run lint` both clean. Still need device-level/manual coverage. | 2026-07-29 |
 | Manual smoke checklist | Not started | Create and track repeatable launch/onboarding/scan test passes. | 2026-05-28 |
 | App Store metadata draft | Not started | Name, subtitle, description, keywords, screenshots not drafted. | 2026-05-28 |
 | App privacy label draft | Not started | Required before TestFlight/App Review. | 2026-05-28 |
@@ -48,3 +48,4 @@ App: GolfLens
 ## Update Log (Append Only)
 
 - 2026-05-28 - Codex: Created App Store readiness tracker and baseline status.
+- 2026-07-29 - Claude: Fixed three scorecard-parser bugs (digit-like player names and out/in totals wrongly flagged as unreadable score cells; a genuinely unreadable cell wrongly reported as high confidence). Added editable-row review/empty-cell highlighting, camera foreground/background lifecycle, friendly capture-error copy, permission-denied Settings shortcut, and accessibility labels/roles across controls. Expanded parser and app test coverage to 18 passing tests; `tsc` and `lint` clean. Updated README to match current (non-live-scan) capture flow.
